@@ -308,3 +308,37 @@ async def test_write_only_released_values(hass: HomeAssistant, hass_ws_client) -
     await ws.send_json({"id": 5, "type": "copilot/write", "component_id": "ww", "slot": "temp_top", "value": 45})
     assert (await ws.receive_json())["error"]["code"] == "not_writable"
     assert float(hass.states.get("input_number.dhw_set").state) == 55
+
+
+async def test_unavailable_warning_closes_while_data_flows(hass: HomeAssistant, hass_ws_client, freezer) -> None:
+    """Regression: frequent updates must not keep postponing the availability check."""
+    from datetime import timedelta
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    entities = ["sensor.press", "binary_sensor.in1", "sensor.lastcode", "sensor.activity", "binary_sensor.charging"]
+    for eid in entities:
+        hass.states.async_set(eid, "unavailable")
+    await _setup(hass)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "copilot/config/save", "plant": PLANT})
+    assert (await ws.receive_json())["success"]
+
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    def active_keys() -> list[str]:
+        return [m["key"] for m in hass.data[DOMAIN].messages.async_list() if m["active"]]
+
+    assert "data_unavailable" in active_keys()
+
+    # gateway is back and publishes every 10 s
+    for step in range(1, 12):
+        for eid in entities:
+            hass.states.async_set(eid, str(step))
+        freezer.tick(timedelta(seconds=10))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    assert "data_unavailable" not in active_keys()

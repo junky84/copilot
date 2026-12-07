@@ -362,8 +362,11 @@ class MessageEngine:
     # ----------------------------------------------------- availability
 
     def _schedule_availability_check(self) -> None:
+        # Throttle, do not debounce: EMS-ESP publishes every few seconds, so pushing the
+        # check back on every state change meant it never ran once data flowed again
+        # and a "data unavailable" warning stayed active forever.
         if self._unsub_avail:
-            self._unsub_avail()
+            return
         self._unsub_avail = async_call_later(self.hass, 90, self._async_check_availability)
 
     @callback
