@@ -100,6 +100,14 @@ export interface TariffConfig {
   gas_eff?: number;
 }
 
+/** A named renovation / change date that splits the heat pump history into periods. */
+export interface Breakpoint {
+  id: string;
+  name: string;
+  /** ISO date (YYYY-MM-DD) */
+  date: string;
+}
+
 /** Before / after: the old boiler's meter as a reference for the heat pump (see data/baseline.ts). */
 export interface BaselineConfig {
   enabled?: boolean;
@@ -118,6 +126,8 @@ export interface BaselineConfig {
   outdoor?: string;
   /** first day of the heat pump (ISO date); the meter is read up to this day */
   switch_date?: string;
+  /** named renovation breakpoints after the switch-over, sorted by date when used */
+  breakpoints?: Breakpoint[];
   /** read the meter from this day on (ISO date), e.g. after insulation work */
   from?: string;
   /** without meter history: yearly consumption in the meter unit */

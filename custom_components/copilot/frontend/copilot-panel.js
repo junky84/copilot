@@ -1,4 +1,4 @@
-import { C as e } from "./chunks/panel-DLrjgr5j.js";
+import { C as e } from "./chunks/panel-QwHv3PPf.js";
 export {
   e as CopilotPanel
 };
