@@ -9,12 +9,15 @@ import {
   baselineOf,
   breakEvenFactor,
   expectedFuel,
+  fitPeriodMetric,
   loadBaseline,
   simBaseline,
+  splitComparePeriods,
   sumCompare,
   type BaselineData,
   type CompareDay,
   type CompareTotals,
+  type PeriodBounds,
 } from "../data/baseline";
 import { AMPEL_COLOR } from "../data/efficiency";
 import { fmtNum, getLang, t } from "../i18n";
@@ -73,6 +76,8 @@ export class CpCompare extends LitElement {
     _data: { state: true },
     _error: { state: true },
     _showBins: { state: true },
+    _tab: { state: true },
+    _breakpointId: { state: true },
   };
   plant!: Plant;
   hass?: Hass;
@@ -81,12 +86,18 @@ export class CpCompare extends LitElement {
   private _data: BaselineData | null = null;
   private _error = "";
   private _showBins = false;
+  private _tab: "gas_after" | "before_after" | "gas_before" = "gas_after";
+  private _breakpointId = "";
   private _loadedAt = 0;
   private _loadedFor: unknown = null;
   private _keyT = "";
   private _keyD = "";
+  private _keyPE = "";
+  private _keyPH = "";
   private _optT?: (th: ChartTheme) => ChartOption;
   private _optD?: (th: ChartTheme) => ChartOption;
+  private _optPE?: (th: ChartTheme) => ChartOption;
+  private _optPH?: (th: ChartTheme) => ChartOption;
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -122,7 +133,7 @@ export class CpCompare extends LitElement {
 
   // ------------------------------------------------------------ tiles
 
-  private _tiles(z: CompareTotals, d: BaselineData) {
+  private _tiles(z: CompareTotals, d: BaselineData, caption?: string) {
     const cfg = baselineOf(this.plant);
     const be = breakEvenFactor(cfg, d.price);
     const eur = (v: number) => `${fmtNum(v, v >= 100 ? 0 : 2)} €`;
@@ -138,7 +149,7 @@ export class CpCompare extends LitElement {
         <p class="muted small">${t("cmp.factor_hint")}</p>
       </div>
       <div class="card tile">
-        <div class="cap">${t("cmp.since", { n: z.days })}</div>
+        <div class="cap">${caption || t("cmp.since", { n: z.days })}</div>
         <div class="kv"><span>${t("cmp.hp_el")}</span><b>${fmtNum(z.el, 0)} kWh</b></div>
         <div class="kv"><span>${t("cmp.old_fuel")}</span><b>${fmtNum(z.fuel, z.fuel >= 100 ? 0 : 1)} ${this._unit()}</b></div>
         <div class="kv"><span>${t("cmp.old_kwh")}</span><b>${fmtNum(z.fuelKwh, 0)} kWh</b></div>
@@ -363,6 +374,181 @@ export class CpCompare extends LitElement {
     </div>`;
   }
 
+  private _gasView(d: BaselineData, days: CompareDay[], emptyMsg: string, caption?: string) {
+    const cfg = baselineOf(this.plant);
+    const be = breakEvenFactor(cfg, d.price);
+    if (!days.length) return html`<div class="card hint">${emptyMsg}</div>${this._fitInfo(d)}`;
+    const view: BaselineData = { ...d, compare: days };
+    const z = sumCompare(days);
+    return html`
+      ${z ? this._tiles(z, view, caption) : html`<div class="card hint">${emptyMsg}</div>`}
+      ${this._tempChart(view)}
+      ${this._dayChart(days, be)}
+      ${this._fitInfo(d)}
+      <div class="card notes">
+        <div class="cap">${t("cmp.notes")}</div>
+        <ul>
+          <li>${t("cmp.note_model")}</li>
+          <li>${t("cmp.note_dhw")}</li>
+          <li>${t("cmp.note_behaviour")}</li>
+        </ul>
+      </div>
+    `;
+  }
+
+  private _periodChart(bounds: PeriodBounds, metric: "el" | "heat") {
+    const before = fitPeriodMetric(bounds.before, metric);
+    const after = fitPeriodMetric(bounds.after, metric);
+    const cap = t(metric === "heat" ? "cmp.period_heat" : "cmp.period_electricity");
+    if (!before.points.length && !after.points.length) {
+      return html`<div class="card chart">
+        <div class="cap">${cap}</div>
+        <p class="hint">${t(metric === "heat" ? "cmp.period_no_heat" : "cmp.period_no_data")}</p>
+      </div>`;
+    }
+    const name = bounds.selected?.name || "";
+    const locale = getLang() === "de" ? "de-DE" : "en-GB";
+    const dayLabel = (ms: number) => new Date(ms).toLocaleDateString(locale, { day: "2-digit", month: "2-digit" });
+    const colorBefore = C_OLD;
+    const colorAfter = metric === "el" ? C_EL : C_HEAT;
+    const key = JSON.stringify([
+      metric,
+      name,
+      before.points.map((p) => [p.day, p.t, p.v]),
+      after.points.map((p) => [p.day, p.t, p.v]),
+      before.fit && [before.fit.a, before.fit.b],
+      after.fit && [after.fit.a, after.fit.b],
+      getLang(),
+    ]);
+    const build = (th: ChartTheme): ChartOption => {
+      const sB = t("cmp.period_s_before", { name });
+      const sA = t("cmp.period_s_after");
+      const scatter = (pts: { day: number; t: number; v: number }[]) =>
+        pts.map((p) => ({ value: [Math.round(p.t * 10) / 10, Math.round(p.v * 10) / 10], day: p.day }));
+      const trend = (pts: { day: number; t: number; v: number }[], fit: typeof before.fit, color: string, seriesName: string) => {
+        if (!fit || !pts.length) return null;
+        const ts = pts.map((p) => p.t);
+        const lo = Math.min(...ts);
+        const hi = Math.max(...ts);
+        const y = (t0: number) => Math.round((fit.a + fit.b * t0) * 10) / 10;
+        return {
+          name: `${seriesName} ∅`,
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color, width: 2, type: "dashed" },
+          itemStyle: { color },
+          data: [[lo, y(lo)], [hi, y(hi)]],
+        };
+      };
+      const series = [
+        { name: sB, type: "scatter", symbolSize: 9, itemStyle: { color: colorBefore }, data: scatter(before.points) },
+        { name: sA, type: "scatter", symbolSize: 9, itemStyle: { color: colorAfter }, data: scatter(after.points) },
+        trend(before.points, before.fit, colorBefore, sB),
+        trend(after.points, after.fit, colorAfter, sA),
+      ].filter((s) => !!s);
+      return {
+        animationDuration: 400,
+        textStyle: { fontFamily: "inherit" },
+        grid: { left: 8, right: 8, top: 50, bottom: 8, containLabel: true },
+        legend: { top: 0, right: 0, itemWidth: 12, itemHeight: 12, textStyle: { color: th.muted }, inactiveColor: th.border },
+        tooltip: {
+          ...tipBase(th),
+          trigger: "item",
+          formatter: (p: any) => {
+            const d = p.data;
+            if (d?.day !== undefined) {
+              const title = `${dayLabel(d.day)} · ${fmtNum(d.value[0], 1)} °C`;
+              return tipHtml(title, [[p.marker || "", p.seriesName, `${fmtNum(d.value[1], 1)} kWh`, ""]]);
+            }
+            return `${p.seriesName}: ${fmtNum(p.value[1], 1)} kWh`;
+          },
+        },
+        xAxis: {
+          type: "value",
+          name: "°C",
+          nameTextStyle: { color: th.muted },
+          axisLine: { lineStyle: { color: th.border } },
+          axisLabel: { color: th.muted },
+          splitLine: { show: false },
+        },
+        yAxis: {
+          type: "value",
+          name: t("cmp.kwh_day"),
+          min: 0,
+          nameTextStyle: { color: th.muted, align: "left" },
+          axisLabel: { color: th.muted },
+          splitLine: { lineStyle: { color: th.border, type: "dashed" } },
+        },
+        series,
+      };
+    };
+    if (metric === "el") {
+      if (key !== this._keyPE) {
+        this._keyPE = key;
+        this._optPE = build;
+      }
+    } else if (key !== this._keyPH) {
+      this._keyPH = key;
+      this._optPH = build;
+    }
+    const opt = metric === "el" ? this._optPE : this._optPH;
+    const formula = (fit: typeof before.fit, label: string) =>
+      fit
+        ? `${label}: ${t("cmp.period_formula", { a: fmtNum(fit.a, 2), b: fmtNum(-fit.b, 3), r2: fmtNum(fit.r2, 2), n: fit.n })}`
+        : `${label}: ${t("cmp.period_no_data")}`;
+    const fits = [formula(before.fit, t("cmp.period_before", { name })), formula(after.fit, t("cmp.period_after"))].filter(Boolean);
+    return html`<div class="card chart">
+      <div class="cap">${cap}</div>
+      <p class="muted small">${fits.join(" · ")}</p>
+      <cp-echart .option=${opt}></cp-echart>
+      <p class="muted small">${t("cmp.period_hint")}</p>
+    </div>`;
+  }
+
+  private _periodView(bounds: PeriodBounds) {
+    if (!bounds.breakpoints.length || !bounds.selected) return html`<div class="card hint">${t("cmp.bp_none")}</div>`;
+    const name = bounds.selected.name;
+    if (!bounds.before.length) return html`<div class="card hint">${t("cmp.bp_empty_before", { name })}</div>`;
+    if (!bounds.after.length) return html`<div class="card hint">${t("cmp.bp_empty_after")}</div>`;
+    const locale = getLang() === "de" ? "de-DE" : "en-GB";
+    const date = (ms?: number) => (ms === undefined ? "" : new Date(ms).toLocaleDateString(locale, { day: "2-digit", month: "2-digit", year: "2-digit" }));
+    return html`
+      <div class="card info">
+        <div class="cap">${t("cmp.tabs.before_after")}</div>
+        <div class="facts">
+          <div class="kv"><span>${t("cmp.bp_before", { name, from: date(bounds.beforeFrom), to: date(bounds.beforeTo) })}</span><b>${bounds.before.length} ${t("cmp.days")}</b></div>
+          <div class="kv"><span>${t("cmp.bp_after", { n: bounds.after.length })}</span><b>${date(bounds.afterFrom)} – ${date(bounds.afterTo)}</b></div>
+        </div>
+        <p class="muted small">${t("cmp.bp_hint")}</p>
+      </div>
+      ${this._periodChart(bounds, "el")}
+      ${this._periodChart(bounds, "heat")}
+    `;
+  }
+
+  private _header(bounds: PeriodBounds) {
+    const tabs: ["gas_after" | "before_after" | "gas_before", string][] = [
+      ["gas_after", "cmp.tabs.gas_after"],
+      ["before_after", "cmp.tabs.before_after"],
+      ["gas_before", "cmp.tabs.gas_before"],
+    ];
+    return html`<div class="card toolbar">
+      <div class="tabs">
+        ${tabs.map(
+          ([id, key]) => html`<button class=${this._tab === id ? "tab active" : "tab"} @click=${() => (this._tab = id)}>${bounds.selected ? `${t(key)} · ${bounds.selected.name}` : t(key)}</button>`,
+        )}
+      </div>
+      ${bounds.breakpoints.length
+        ? html`<label class="field inline">${t("cmp.bp_label")}
+            <select @change=${(e: Event) => (this._breakpointId = (e.target as HTMLSelectElement).value)}>
+              ${bounds.breakpoints.map(
+                (b) => html`<option value=${b.id} ?selected=${bounds.selected?.id === b.id}>${b.name} (${b.date})</option>`,
+              )}
+            </select></label>`
+        : html`<span class="muted small">${t("cmp.bp_none")}</span>`}
+    </div>`;
+  }
+
   render() {
     const d = this._data;
     if (this._error) return html`<div class="card err">${this._error}</div>`;
@@ -375,23 +561,29 @@ export class CpCompare extends LitElement {
         <p class="muted small">${t("cmp.setup")}</p>
       </div>`;
     }
-    const cfg = baselineOf(this.plant);
-    const be = breakEvenFactor(cfg, d.price);
-    const z = sumCompare(d.compare);
-    return html`
-      ${z ? this._tiles(z, d) : html`<div class="card hint">${t("cmp.no_days")}</div>`}
-      ${this._tempChart(d)}
-      ${d.compare.length ? this._dayChart(d.compare, be) : nothing}
-      ${this._fitInfo(d)}
-      <div class="card notes">
-        <div class="cap">${t("cmp.notes")}</div>
-        <ul>
-          <li>${t("cmp.note_model")}</li>
-          <li>${t("cmp.note_dhw")}</li>
-          <li>${t("cmp.note_behaviour")}</li>
-        </ul>
-      </div>
-    `;
+    const bounds = splitComparePeriods(this.plant, d.compare, this._breakpointId || undefined);
+    let content;
+    if (this._tab === "before_after") {
+      content = this._periodView(bounds);
+    } else if (this._tab === "gas_before") {
+      if (!bounds.breakpoints.length || !bounds.selected) {
+        content = html`<div class="card hint">${t("cmp.bp_none")}</div>${this._fitInfo(d)}`;
+      } else {
+        const name = bounds.selected.name;
+        const locale = getLang() === "de" ? "de-DE" : "en-GB";
+        const date = (ms?: number) => (ms === undefined ? "" : new Date(ms).toLocaleDateString(locale, { day: "2-digit", month: "2-digit", year: "2-digit" }));
+        content = this._gasView(
+          d,
+          bounds.before,
+          t("cmp.bp_empty_before", { name }),
+          t("cmp.bp_before", { name, from: date(bounds.beforeFrom), to: date(bounds.beforeTo) }),
+        );
+      }
+    } else {
+      const emptyMsg = bounds.breakpoints.length ? t("cmp.bp_empty_after") : t("cmp.no_days");
+      content = this._gasView(d, bounds.after, emptyMsg);
+    }
+    return html`${this._header(bounds)} ${content}`;
   }
 
   static styles = [
@@ -424,6 +616,12 @@ export class CpCompare extends LitElement {
       .intro { display: grid; gap: 6px; max-width: 70ch; }
       .intro h3 { margin: 0; }
       .intro p { margin: 0; }
+      .toolbar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; }
+      .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+      .tab { border: 1px solid var(--cp-border); background: transparent; color: var(--cp-muted); border-radius: 10px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
+      .tab.active { color: var(--cp-text); border-color: var(--cp-accent); background: color-mix(in srgb, var(--cp-accent) 12%, transparent); }
+      .inline { display: inline-flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; }
+      .inline select { width: auto; max-width: 280px; }
       .hint { color: var(--cp-warn); font-size: 13px; }
       .err { color: var(--cp-error); }
     `,

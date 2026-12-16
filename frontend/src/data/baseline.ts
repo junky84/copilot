@@ -15,7 +15,7 @@
 
 import { tariffOf } from "./costs";
 import { midnight } from "./efficiency";
-import type { BaselineConfig, Hass, Plant } from "../types";
+import type { BaselineConfig, Breakpoint, Hass, Plant } from "../types";
 import type { Simulator } from "../sim/simulator";
 
 export type FuelUnit = "m3" | "kwh" | "l";
@@ -27,7 +27,7 @@ export const UNIT_DEFAULTS: Record<FuelUnit, { kwh: number; co2: number; price: 
   l: { kwh: 10, co2: 0.266, price: 1.0 },
 };
 
-export const DEFAULT_BASELINE: Required<Omit<BaselineConfig, "meter" | "outdoor" | "switch_date" | "from" | "annual">> = {
+export const DEFAULT_BASELINE: Required<Omit<BaselineConfig, "meter" | "outdoor" | "switch_date" | "from" | "annual" | "breakpoints">> = {
   enabled: false,
   unit: "m3",
   kwh_per_unit: UNIT_DEFAULTS.m3.kwh,
@@ -321,6 +321,121 @@ export function sumCompare(days: CompareDay[]): CompareTotals | null {
 export function breakEvenFactor(cfg: ReturnType<typeof baselineOf>, price: number): number {
   const usefulPrice = cfg.price / cfg.kwh_per_unit / (cfg.eff / 100);
   return price / usefulPrice;
+}
+
+// ------------------------------------------------------------- periods
+
+function dayOf(iso: string): number | undefined {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? undefined : midnight(d);
+}
+
+/** Valid, de-duplicated breakpoints after the switch-over, sorted by date. */
+export function plantBreakpoints(plant: Plant): Breakpoint[] {
+  const cfg = plant.settings.baseline || {};
+  const sw = cfg.switch_date ? dayOf(cfg.switch_date) : undefined;
+  const out: { bp: Breakpoint; day: number }[] = [];
+  const seen = new Set<string>();
+  for (const [i, b] of (cfg.breakpoints || []).entries()) {
+    if (!b || !b.date) continue;
+    const day = dayOf(b.date);
+    if (day === undefined) continue;
+    if (sw !== undefined && day <= sw) continue;
+    const id = b.id || `bp-${day}-${i}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ day, bp: { id, name: (b.name || "").trim() || b.date, date: b.date } });
+  }
+  return out.sort((a, b) => a.day - b.day || a.bp.name.localeCompare(b.bp.name)).map((x) => x.bp);
+}
+
+export interface PeriodBounds {
+  switchDate: number;
+  breakpoints: Breakpoint[];
+  selected?: Breakpoint;
+  /** period immediately before the selected breakpoint (empty without breakpoints) */
+  before: CompareDay[];
+  /** latest / current heat pump period after the last breakpoint */
+  after: CompareDay[];
+  beforeFrom?: number;
+  beforeTo?: number;
+  afterFrom?: number;
+  afterTo?: number;
+}
+
+/** Split the heat pump days into the period before the selected breakpoint and the current after period. */
+export function splitComparePeriods(plant: Plant, days: CompareDay[], selectedId?: string): PeriodBounds {
+  const bps = plantBreakpoints(plant);
+  const sw = dayOf(plant.settings.baseline?.switch_date || "") ?? 0;
+  const selected = bps.find((b) => b.id === selectedId) || bps[bps.length - 1];
+  const latest = bps[bps.length - 1];
+  const latestDay = latest ? dayOf(latest.date) : undefined;
+  const after = latestDay !== undefined ? days.filter((d) => d.day > latestDay) : days;
+  let before: CompareDay[] = [];
+  let beforeFrom: number | undefined;
+  let beforeTo: number | undefined;
+  if (selected) {
+    const idx = bps.findIndex((b) => b.id === selected.id);
+    const prevDay = idx > 0 ? dayOf(bps[idx - 1].date) : sw;
+    const selDay = dayOf(selected.date);
+    beforeFrom = prevDay;
+    beforeTo = selDay;
+    if (prevDay !== undefined && selDay !== undefined) before = days.filter((d) => d.day > prevDay && d.day < selDay);
+  }
+  const firstAfter = after.length ? after[0].day : latestDay ?? sw;
+  const lastAfter = after.length ? after[after.length - 1].day : latestDay ?? sw;
+  return {
+    switchDate: sw,
+    breakpoints: bps,
+    selected,
+    before,
+    after,
+    beforeFrom,
+    beforeTo,
+    afterFrom: firstAfter,
+    afterTo: lastAfter,
+  };
+}
+
+export interface EnergyFit {
+  a: number;
+  b: number;
+  r2: number;
+  n: number;
+  from: number;
+  to: number;
+  meanT: number;
+  meanValue: number;
+}
+
+export interface PeriodMetric {
+  metric: "el" | "heat";
+  fit?: EnergyFit;
+  points: { day: number; t: number; v: number }[];
+}
+
+/** Daily heat pump electricity or delivered heat against outdoor temperature for one period. */
+export function fitPeriodMetric(days: CompareDay[], metric: "el" | "heat"): PeriodMetric {
+  const points = days
+    .map((d) => ({ day: d.day, t: d.t, v: metric === "el" ? d.el : d.heat }))
+    .filter((p): p is { day: number; t: number; v: number } => p.v !== undefined && Number.isFinite(p.v) && Number.isFinite(p.t));
+  if (points.length < 3) return { metric, points };
+  const { a, b, r2 } = linreg(points.map((p) => [p.t, p.v]));
+  return {
+    metric,
+    points,
+    fit: {
+      a,
+      b,
+      r2,
+      n: points.length,
+      from: Math.min(...points.map((p) => p.day)),
+      to: Math.max(...points.map((p) => p.day)),
+      meanT: mean(points.map((p) => p.t)),
+      meanValue: mean(points.map((p) => p.v)),
+    },
+  };
 }
 
 // ------------------------------------------------------------- loading

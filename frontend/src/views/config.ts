@@ -2,7 +2,7 @@ import { LitElement, css, html, nothing } from "lit";
 import { INDOOR_MODELS, OUTDOOR_MODELS, slotsOf } from "../catalog";
 import { slotLabel, t } from "../i18n";
 import { icon, ui } from "../styles";
-import type { ComponentType, EnergyConfig, Hass, Plant, UserIcon } from "../types";
+import type { Breakpoint, ComponentType, EnergyConfig, Hass, Plant, UserIcon } from "../types";
 import { suggestEnergy } from "../data/energy";
 import { tariffOf } from "../data/costs";
 import { UNIT_DEFAULTS, baselineOf, type FuelUnit } from "../data/baseline";
@@ -445,6 +445,10 @@ export class CpSettings extends LitElement {
       html`<label class="field">${label}<input type="date" .value=${(draft[key] as string) || ""}
         @change=${(e: Event) => set({ [key]: (e.target as HTMLInputElement).value || undefined })} /></label>`;
     const unitLabel = t(`cmp.unit.${b.unit}`);
+    const bps: Breakpoint[] = draft.breakpoints || [];
+    const setBp = (next: Breakpoint[]) => set({ breakpoints: next.length ? next : undefined });
+    const newId = () => `bp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const updBp = (i: number, patch: Partial<Breakpoint>) => setBp(bps.map((x, j) => (j === i ? { ...x, ...patch } : x)));
     return html`<div class="card wrap">
       <h2>${t("st.baseline")}</h2>
       <p class="muted">${t("st.baseline_hint")}</p>
@@ -470,6 +474,22 @@ export class CpSettings extends LitElement {
         ${num("eff", t("st.b_eff"), "1", b.eff)}
         ${num("price", t("st.b_price", { unit: unitLabel }), "0.001", b.price)}
         ${num("co2_per_kwh", t("st.b_co2"), "0.001", b.co2_per_kwh)}
+      </div>
+      <div class="bps">
+        <div class="bphead">${t("st.b_breakpoints")}</div>
+        <p class="muted">${t("st.b_breakpoints_hint")}</p>
+        ${bps.length
+          ? bps.map(
+              (bp, i) => html`<div class="bprow">
+                <input type="text" placeholder=${t("st.b_bp_name")} .value=${bp.name || ""}
+                  @change=${(e: Event) => updBp(i, { name: (e.target as HTMLInputElement).value })} />
+                <input type="date" .value=${bp.date || ""}
+                  @change=${(e: Event) => updBp(i, { date: (e.target as HTMLInputElement).value })} />
+                <button class="ghost" @click=${() => setBp(bps.filter((_, j) => j !== i))}>${t("st.b_bp_remove")}</button>
+              </div>`,
+            )
+          : html`<p class="muted small">${t("st.b_bp_empty")}</p>`}
+        <button class="ghost" @click=${() => setBp([...bps, { id: newId(), name: "", date: "" }])}>+ ${t("st.b_bp_add")}</button>
       </div>
       <details>
         <summary>${t("st.b_annual_title")}</summary>
@@ -707,6 +727,9 @@ export class CpSettings extends LitElement {
       :host { display: grid; gap: 16px; align-content: start; }
       h2 { margin: 0; }
       .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px 16px; }
+      .bps { display: grid; gap: 8px; }
+      .bphead { font-size: 13px; font-weight: 700; }
+      .bprow { display: grid; grid-template-columns: minmax(120px, 1fr) auto auto; gap: 8px; align-items: center; }
       .check { display: flex; gap: 8px; align-items: center; font-size: 13px; margin-top: 6px; }
       .check input { width: auto; margin: 0; }
       .backups { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
