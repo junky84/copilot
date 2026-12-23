@@ -17,6 +17,8 @@ export interface CheckResult {
   /** translation key + params for the explanation */
   detail: string;
   params: Record<string, any>;
+  /** translation key: why exactly the lamp is not green */
+  reason?: string;
   /** translation key of the advice shown when not green */
   hint?: string;
 }
@@ -57,6 +59,22 @@ function periods(mask: boolean[]): [number, number][] {
 function mean(values: (number | null)[]): number | undefined {
   const v = values.filter((x): x is number => x !== null);
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : undefined;
+}
+
+const TREND_DAYS = 14;
+const TREND_MIN_DAYS = 7;
+/** the first and last days of the range are averaged over this many days */
+const TREND_EDGE = 3;
+/** lasting pressure loss (bar) that is worth a warning */
+export const PRESSURE_DROP = 0.2;
+
+/**
+ * Lasting change of the system pressure from daily means (oldest first). Single readings do not
+ * tell anything: the pressure swings by up to 0.5 bar a day with the water temperature.
+ */
+export function pressureTrend(days: number[]): { from: number; to: number; days: number } | undefined {
+  if (days.length < TREND_MIN_DAYS) return undefined;
+  return { from: mean(days.slice(0, TREND_EDGE))!, to: mean(days.slice(-TREND_EDGE))!, days: days.length };
 }
 
 const first = (plant: Plant, ...types: string[]) => plant.components.find((c) => types.includes(c.type));
@@ -205,14 +223,24 @@ export async function runChecks(plant: Plant, src: ValueSource, hours = 24, now 
     const hi = Number(iu.props.pressure_max ?? 2.7);
     const min = Math.min(...vals);
     const max = Math.max(...vals);
-    const drop = vals.length ? vals[0] - vals[vals.length - 1] : 0;
+    // without statistics only the limits are checked
+    const trend = pressureTrend((await src.dailyMeans?.(iu, "pressure", TREND_DAYS).catch(() => [])) ?? []);
+    const falling = !!trend && trend.from - trend.to > PRESSURE_DROP;
+    const cause = min < lo ? "low" : max > hi ? "high" : falling ? "falling" : min < lo + 0.2 ? "near" : undefined;
     results.push({
       id: "pressure",
-      ampel: min < lo || max > hi ? "red" : min < lo + 0.2 || drop > 0.2 ? "yellow" : "green",
+      ampel: cause === "low" || cause === "high" ? "red" : cause ? "yellow" : "green",
       value: `${fmtNum(min, 1)}–${fmtNum(max, 1)} bar`,
-      detail: "chk.pressure.detail",
-      params: { min, max, lo, hi },
-      hint: "chk.pressure.hint",
+      detail: trend ? "chk.pressure.detail_trend" : "chk.pressure.detail",
+      params: {
+        min,
+        max,
+        lo,
+        hi,
+        ...(trend && { days: trend.days, from: fmtNum(trend.from, 2), to: fmtNum(trend.to, 2), drop: fmtNum(trend.from - trend.to, 2) }),
+      },
+      reason: cause && `chk.pressure.why_${cause}`,
+      hint: cause === "high" ? "chk.pressure.hint_high" : "chk.pressure.hint",
     });
   }
 

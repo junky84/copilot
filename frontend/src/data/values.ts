@@ -6,6 +6,8 @@ import type { FlowCond, Hass, HistoryPoint, Pipe, Plant, PlantComponent, SlotVal
 export interface ValueSource {
   get(c: PlantComponent, slot: string): SlotValue | undefined;
   history(c: PlantComponent, slot: string, hours: number): Promise<HistoryPoint[]>;
+  /** mean per complete day, oldest first (long-term statistics; not available in the demo) */
+  dailyMeans?(c: PlantComponent, slot: string, days: number): Promise<number[]>;
   entityOf(c: PlantComponent, slot: string): string | undefined;
   /** raw entity lookup, used for pipe bindings */
   getEntity(entityId: string): SlotValue | undefined;
@@ -74,6 +76,25 @@ export class HassSource implements ValueSource {
     const entityId = this.entityOf(c, slot);
     if (!entityId) return [];
     return fetchHistory(this.hass, entityId, hours);
+  }
+
+  async dailyMeans(c: PlantComponent, slot: string, days: number): Promise<number[]> {
+    const entityId = this.entityOf(c, slot);
+    if (!entityId) return [];
+    // up to last midnight: the running day would only cover part of the daily swing
+    const end = new Date();
+    end.setHours(0, 0, 0, 0);
+    const start = new Date(end);
+    start.setDate(start.getDate() - days);
+    const res = await this.hass.callWS<Record<string, { start: number; mean?: number | null }[]>>({
+      type: "recorder/statistics_during_period",
+      start_time: start.toISOString(),
+      end_time: end.toISOString(),
+      statistic_ids: [entityId],
+      period: "day",
+      types: ["mean"],
+    });
+    return (res[entityId] || []).filter((r) => r.start >= start.getTime() && r.start < end.getTime()).map((r) => r.mean).filter((v): v is number => v != null);
   }
 }
 

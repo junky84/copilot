@@ -84,7 +84,7 @@ export class CpCheck extends LitElement {
                     ${c.value ? html`<span class="val">${c.value}</span>` : nothing}
                   </div>
                   <div class="detail">${t(c.detail, params(c.params))}</div>
-                  ${c.hint && (c.ampel === "yellow" || c.ampel === "red") ? html`<div class="hint">${t(c.hint, params(c.params))}</div>` : nothing}
+                  ${c.hint && (c.ampel === "yellow" || c.ampel === "red") ? html`<div class="hint">${c.reason ? html`<b>${t(c.reason, params(c.params))}</b><br />` : nothing}${t(c.hint, params(c.params))}</div>` : nothing}
                   ${c.ampel === "green" ? html`<div class="ok">${t("chk.ok")}</div>` : nothing}
                 </div>
               </div>`,
