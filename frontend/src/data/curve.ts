@@ -52,3 +52,26 @@ export function suggestOffset(p: CurveParams, roomMean: number): number {
   const delta = (p.roomSet - roomMean) * factor;
   return Math.round(delta * 2) / 2;
 }
+
+/**
+ * Hours after a hot water charge that do not belong to the curve either: the buffer has cooled
+ * down meanwhile, and the controller catches up with full power (first too cold, then overshoot).
+ */
+export const DHW_RECOVERY_H = 2;
+
+const HOUR = 3600_000;
+
+/** Full hours (epoch ms) touched by a hot water charge [from, to] (epoch ms). */
+export function hoursOf(from: number, to: number): number[] {
+  const first = Math.floor(from / HOUR) * HOUR;
+  const out = [first];
+  for (let h = first + HOUR; h < to; h += HOUR) out.push(h);
+  return out;
+}
+
+/** Hours with a hot water charge plus the recovery hours after them. */
+export function withRecovery(dhwHours: Iterable<number>): Set<number> {
+  const out = new Set<number>();
+  for (const h of dhwHours) for (let k = 0; k <= DHW_RECOVERY_H; k++) out.add(h + k * HOUR);
+  return out;
+}

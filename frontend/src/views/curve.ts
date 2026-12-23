@@ -2,9 +2,9 @@ import { LitElement, css, html, nothing } from "lit";
 import { fmtNum, t } from "../i18n";
 import { icon, ui } from "../styles";
 import type { Hass, Plant, PlantComponent } from "../types";
-import type { ValueSource } from "../data/values";
+import { componentFlags, normalizeActivity, parseState, truthy, type ValueSource } from "../data/values";
 import type { Simulator } from "../sim/simulator";
-import { defaultCurve, flowTarget, suggestOffset, type CurveParams } from "../data/curve";
+import { DHW_RECOVERY_H, defaultCurve, flowTarget, hoursOf, suggestOffset, withRecovery, type CurveParams } from "../data/curve";
 import { afterChange, coachStatus, jumpDisturbed, newCoach, MIN_DAYS, SETTLE_H, type CoachLogEntry, type CoachState, type CoachStatus } from "../data/coach";
 import "./coach";
 // ECharts is loaded on demand (separate chunk)
@@ -19,6 +19,8 @@ interface Pt {
   age: number; // 0 = newest, 1 = oldest
   /** the heat pump heated in this hour (false: above the heating limit) */
   heating: boolean;
+  /** hot water charge or recovery after it: the flow temperature says nothing about the curve */
+  dhw?: boolean;
 }
 
 const H = 3600_000;
@@ -157,7 +159,9 @@ export class CpCurve extends LitElement {
       return;
     }
     try {
-      this._points = this.sim ? this._simPoints() : await this._hassPoints(hc, ou, iu);
+      const points = this.sim ? this._simPoints() : await this._hassPoints(hc, ou, iu);
+      const dhw = withRecovery(this.sim ? this._simDhwHours() : await this._dhwHours(ou, iu));
+      this._points = points.map((p) => (dhw.has(p.ts) ? { ...p, dhw: true } : p));
     } catch {
       this._points = [];
     }
@@ -210,6 +214,66 @@ export class CpCurve extends LitElement {
       }
     }
     return out;
+  }
+
+  /** Demo: hours of the last day in which the simulated heat pump charged hot water. */
+  private _simDhwHours(): number[] {
+    const sim = this.sim!;
+    const now = Math.floor(Date.now() / H) * H;
+    const hours = new Set<number>();
+    for (const p of sim.history("outdoor", "activity", 24)) {
+      if (p.raw === "hot_water") hours.add(now - Math.ceil((sim.time - p.t) / 3600) * H);
+    }
+    return [...hours];
+  }
+
+  /**
+   * Hours (epoch ms) with a hot water charge. The recorder keeps states only for some days, so
+   * the hourly statistics of the hot water energy counter cover the older hours; the history
+   * adds short charges that did not move the counter.
+   */
+  private async _dhwHours(ou: PlantComponent, iu?: PlantComponent): Promise<number[]> {
+    if (!this.hass) return [];
+    const now = new Date();
+    // a charge right before the range still affects its first hours
+    const start = new Date(this._range(now).start.getTime() - (DHW_RECOVERY_H + 1) * H);
+    const tank = this.plant.components.find((c) => c.type === "dhw_tank");
+    const counter = iu?.bindings.heat_energy_dhw || iu?.bindings.el_energy_dhw;
+    const activity = ou.bindings.activity;
+    const state = tank?.bindings.charging || iu?.bindings.dhw_charging || iu?.bindings.vw1_position || activity;
+    const fromCounter = async (): Promise<number[]> => {
+      if (!counter) return [];
+      const res = await this.hass!.callWS<Record<string, { start: number; change?: number | null }[]>>({
+        type: "recorder/statistics_during_period",
+        start_time: start.toISOString(),
+        end_time: now.toISOString(),
+        statistic_ids: [counter],
+        period: "hour",
+        types: ["change"],
+        units: { energy: "kWh" },
+      });
+      return (res[counter] || []).filter((r) => (r.change ?? 0) > 0.1).map((r) => r.start);
+    };
+    const fromHistory = async (): Promise<number[]> => {
+      if (!state) return [];
+      const res = await this.hass!.callWS<Record<string, { s: string; lu: number }[]>>({
+        type: "history/history_during_period",
+        start_time: start.toISOString(),
+        end_time: now.toISOString(),
+        entity_ids: [state],
+        minimal_response: true,
+        no_attributes: true,
+      });
+      const rows = res[state] || [];
+      return rows.flatMap((r, i) => {
+        const v = parseState(r.s);
+        const on = state === activity ? normalizeActivity(v) === "hot_water" : truthy(v);
+        return on ? hoursOf(r.lu * 1000, i + 1 < rows.length ? rows[i + 1].lu * 1000 : now.getTime()) : [];
+      });
+    };
+    // either source alone is still useful
+    const res = await Promise.allSettled([fromCounter(), fromHistory()]);
+    return res.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
   }
 
   /** Hourly means from the recorder's long-term statistics. */
@@ -462,7 +526,9 @@ export class CpCurve extends LitElement {
     const liveOut = ou ? this.src.get(ou, "outdoor_temp") : undefined;
     const liveFlow = (hc && this.src.get(hc, "flow_temp")) || (iu && this.src.get(iu, "supply_temp"));
     const lo = liveOut?.available ? liveOut.num : null;
-    const lf = liveFlow?.available ? liveFlow.num : null;
+    // while hot water is charged the supply sensor shows the tank circuit, not the heating circuit
+    const charging = (!!ou && componentFlags(ou, this.src).has("mode_hot_water")) || (!!iu && componentFlags(iu, this.src).has("b"));
+    const lf = liveFlow?.available && !charging ? liveFlow.num : null;
     const target = lo !== null ? flowTarget(cur, lo) : null;
     const curLine = line(cur);
     const nextLine = next ? line(next) : [];
@@ -606,7 +672,10 @@ export class CpCurve extends LitElement {
     this._fixDue(coach, status);
     const rooms = pts.filter((p) => p.age < 0.5 && p.room !== undefined).map((p) => p.room!);
     const roomMean = rooms.length ? rooms.reduce((a, b) => a + b, 0) / rooms.length : undefined;
-    const dev = pts.length ? pts.reduce((s, p) => s + (p.flow - (flowTarget(cur, p.tOut) ?? p.flow)), 0) / pts.length : undefined;
+    // the room temperature barely notices a hot water charge, the flow temperature does
+    const flowPts = pts.filter((p) => !p.dhw);
+    const dhwHidden = pts.length - flowPts.length;
+    const dev = flowPts.length ? flowPts.reduce((s, p) => s + (p.flow - (flowTarget(cur, p.tOut) ?? p.flow)), 0) / flowPts.length : undefined;
     const suggestion = roomMean !== undefined ? suggestOffset(cur, roomMean) : 0;
     const circuits = this._circuits;
     return html`
@@ -625,7 +694,8 @@ export class CpCurve extends LitElement {
             <span class="lg"><i class="l-pt"></i>${this._pointsLabel()}</span>
             <span class="lg"><i class="l-live"></i>${t("cv.now")}</span>
           </div>
-          ${this._chart(cur, next, pts)}
+          ${this._chart(cur, next, flowPts)}
+          ${dhwHidden ? html`<p class="muted small">${t("cv.dhw_hidden", { n: dhwHidden, h: DHW_RECOVERY_H })}</p>` : nothing}
           ${this.sim ? html`<p class="muted small">${t("cv.demo_note")}</p>` : nothing}
           ${!this.sim && this.admin
             ? html`<div class="row since">
