@@ -341,18 +341,18 @@ type StatRow = { start: number; change?: number | null; mean?: number | null; mi
 const DAY = 86400_000;
 
 /** Outdoor temperature entity: the configured one, else the heat pump's sensor. */
-function outdoorEntity(plant: Plant): string | undefined {
+export function outdoorEntity(plant: Plant): string | undefined {
   const cfg = plant.settings.baseline;
   if (cfg?.outdoor) return cfg.outdoor;
   return plant.components.find((c) => c.type === "outdoor_unit")?.bindings.outdoor_temp;
 }
 
-function elEntity(plant: Plant): string | undefined {
+export function elEntity(plant: Plant): string | undefined {
   const iu = plant.components.find((c) => c.type === "indoor_unit");
   return iu?.bindings.el_energy_total;
 }
 
-function heatEntity(plant: Plant): string | undefined {
+export function heatEntity(plant: Plant): string | undefined {
   const iu = plant.components.find((c) => c.type === "indoor_unit");
   return iu?.bindings.heat_energy_total;
 }

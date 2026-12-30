@@ -3,8 +3,9 @@ import { LitElement, css, html, nothing, svg } from "lit";
 import type { ChartOption, ChartTheme } from "./echart";
 import { loadCostDays, sumCosts, type CostDay, type CostTotals } from "../data/costs";
 import { loadBaseline, simBaseline } from "../data/baseline";
+import { addDays, isoDay, loadExportDays, parseDay, toCsv } from "../data/export";
 import { fmtNum, getLang, t } from "../i18n";
-import { ui } from "../styles";
+import { icon, ui } from "../styles";
 import type { Hass, Plant } from "../types";
 import type { ValueSource } from "../data/values";
 import type { Simulator } from "../sim/simulator";
@@ -13,6 +14,7 @@ import {
   ampel,
   hassEfficiency,
   liveCop,
+  midnight,
   simEfficiency,
   spf,
   type EfficiencyData,
@@ -50,7 +52,16 @@ export class CpEfficiency extends LitElement {
     _data: { state: true },
     _error: { state: true },
     _costs: { state: true },
+    _from: { state: true },
+    _to: { state: true },
+    _csvBusy: { state: true },
+    _csvMsg: { state: true },
   };
+  /** export range, yyyy-mm-dd; empty = default (the last year up to yesterday) */
+  private _from = "";
+  private _to = "";
+  private _csvBusy = false;
+  private _csvMsg = "";
   private _costs: CostDay[] = [];
   private _costKey = "";
   private _costOption?: (th: ChartTheme) => ChartOption;
@@ -261,14 +272,15 @@ export class CpEfficiency extends LitElement {
     const eur = (v: number) => `${fmtNum(v, v >= 100 ? 0 : 2)} €`;
     const share = c && c.el > 0.05 && !c.noShare ? c.self / c.el : undefined;
     const perKwh = c && c.heat > 0.1 ? (c.cost + c.feedLoss) / c.heat : undefined;
-    const saving = c && c.gas > 0.01 ? 1 - (c.cost + c.feedLoss) / c.gas : undefined;
+    const saved = c && c.gas > 0.01 ? c.gas - c.cost - c.feedLoss : undefined;
     return html`<div class="card tile">
       <div class="cap">${t(`cost.${key}`)}${c?.estimated ? html` <span class="est">${t("eff.estimate")}</span>` : nothing}</div>
       <div class="spf">${c ? eur(c.cost) : "–"}<small>${t("cost.grid_cost")}</small></div>
       <div class="kv"><span>${t("cost.pv_share")}</span><b>${share !== undefined ? fmtNum(share * 100, 0) + " %" : "–"}</b></div>
       <div class="kv"><span>${t("cost.feed_loss")}</span><b>${c && !c.noShare ? eur(c.feedLoss) : "–"}</b></div>
       <div class="kv"><span>${t("cost.per_kwh")}</span><b>${perKwh !== undefined ? fmtNum(perKwh * 100, 1) + " ct" : "–"}</b></div>
-      <div class="kv"><span>${t(c?.gasBaseline ? "cost.vs_old" : "cost.vs_gas")}</span><b class=${saving !== undefined && saving >= 0 ? "good" : ""}>${c ? eur(c.gas) : "–"}${saving !== undefined ? html` <small>(${saving >= 0 ? "−" : "+"}${fmtNum(Math.abs(saving) * 100, 0)} %)</small>` : nothing}</b></div>
+      <div class="kv"><span>${t(c?.gasBaseline ? "cost.vs_old" : "cost.vs_gas")}</span><b>${c ? eur(c.gas) : "–"}</b></div>
+      <div class="kv" title=${t("cost.saved_tip")}><span>${t(saved !== undefined && saved < 0 ? "cost.extra" : "cost.saved")}</span><b class=${saved !== undefined && saved >= 0 ? "good" : ""}>${c && saved !== undefined ? html`${eur(Math.abs(saved))} <small>(${fmtNum((Math.abs(saved) / c.gas) * 100, 0)} %)</small>` : "–"}</b></div>
     </div>`;
   }
 
@@ -322,6 +334,52 @@ export class CpEfficiency extends LitElement {
       </div>`;
   }
 
+  // ------------------------------------------------------------ export
+
+  private async _exportCsv(from: string, to: string): Promise<void> {
+    if (this._csvBusy) return;
+    this._csvBusy = true;
+    this._csvMsg = "";
+    try {
+      const live = this.hass && !this.hass.__standalone ? this.hass : undefined;
+      const days = await loadExportDays(this.plant, this.sim, live, parseDay(from), parseDay(to));
+      if (!days.length) {
+        this._csvMsg = t("csv.empty");
+        return;
+      }
+      const a = document.createElement("a");
+      // byte order mark: Excel reads the file as UTF-8 only with it
+      a.href = URL.createObjectURL(new Blob(["\ufeff", toCsv(days, this.plant)], { type: "text/csv;charset=utf-8" }));
+      a.download = `copilot-${isoDay(days[0].day)}_${isoDay(days[days.length - 1].day)}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      this._csvMsg = t("csv.done", { n: days.length });
+    } catch (err: any) {
+      this._csvMsg = err?.message || String(err);
+    } finally {
+      this._csvBusy = false;
+    }
+  }
+
+  private _exportSection() {
+    // only complete days: up to yesterday
+    const last = addDays(midnight(this.sim ? new Date(this.sim.time * 1000) : new Date()), -1);
+    const max = isoDay(last);
+    const from = this._from || isoDay(addDays(last, -364));
+    const to = this._to || max;
+    const valid = from <= to && to <= max;
+    return html`<div class="card">
+      <div class="cap">${t("csv.title")}</div>
+      <div class="csv">
+        <label class="field">${t("csv.from")}<input type="date" .value=${from} max=${to} @change=${(e: Event) => (this._from = (e.target as HTMLInputElement).value)} /></label>
+        <label class="field">${t("csv.to")}<input type="date" .value=${to} min=${from} max=${max} @change=${(e: Event) => (this._to = (e.target as HTMLInputElement).value)} /></label>
+        <button ?disabled=${!valid || this._csvBusy} @click=${() => this._exportCsv(from, to)}>${icon("download")} ${t("csv.button")}</button>
+        <span class="muted">${this._csvMsg}</span>
+      </div>
+      <p class="muted small">${t("csv.hint")}</p>
+    </div>`;
+  }
+
   render() {
     const d = this._data;
     return html`
@@ -338,6 +396,7 @@ export class CpEfficiency extends LitElement {
       ${d?.missing ? html`<div class="card hint">${t(`eff.missing.${d.missing}`)}</div>` : nothing}
       ${d ? this._chart(d) : nothing}
       ${this._costSection()}
+      ${this._exportSection()}
     `;
   }
 
@@ -375,6 +434,8 @@ export class CpEfficiency extends LitElement {
       .sec { margin: 18px 0 10px; font-size: 15px; }
       b.good { color: #3ddc97; }
       .tiles + .chart { margin-top: 12px; }
+      .csv { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 8px; font-size: 13px; }
+      .csv input { width: 150px; }
       .hint { font-size: 13px; color: var(--cp-warn); }
       .err { color: var(--cp-error); }
       @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
